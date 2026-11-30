@@ -986,8 +986,8 @@ static void test_dns_cache(void) {
     assert(getsockname(second, (struct sockaddr *)&other, &length) == 0);
     unsigned short other_port = ntohs(other.sin_port);
     socket_t ipv4 = INVALID_FD, ipv6 = INVALID_FD;
-    struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {{0}};
-    struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {{0}};
+    struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {0};
+    struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {0};
     fake_dns = 1;
 
     const char *fallback_hosts[] = {
@@ -1307,6 +1307,26 @@ static void control_pair(socket_t pair[2]) {
     close_socket(listener);
 }
 
+static void test_reply_without_bound_endpoint(void) {
+#ifdef _WIN32
+    WSADATA winsock;
+    assert(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+#endif
+    socket_t control[2];
+    control_pair(control);
+    assert(set_nonblocking(control[1], 1));
+    assert(!send_reply(control[0], 0, INVALID_FD));
+    const unsigned char expected[10] = {5, 1, 0, 1};
+    unsigned char reply[sizeof(expected)];
+    assert(recv_all(control[1], reply, sizeof(reply), monotonic_milliseconds() + 1000));
+    assert(!memcmp(reply, expected, sizeof(reply)));
+    close_socket(control[0]);
+    close_socket(control[1]);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 static void test_udp_completion_deadlines(void) {
 #ifdef _WIN32
     WSADATA winsock;
@@ -1337,7 +1357,7 @@ static void test_udp_completion_deadlines(void) {
     fake_dns = 1;
     for (int mode = 0; mode < 3; ++mode) { /* Numeric, fresh DNS, cached DNS. */
         for (int expired = 0; expired <= 1; ++expired) {
-            struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {{0}};
+            struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {0};
             socket_t ipv6 = INVALID_FD;
             char received[8];
             if (mode == 2) {
@@ -1573,8 +1593,8 @@ static void test_udp_binding_failures(void) {
     const int failures[] = {ENOBUFS, EACCES, -ENOBUFS, -EBADF};
 #endif
     for (unsigned int i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
-        struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {{0}};
-        struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {{0}};
+        struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {0};
+        struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {0};
         socket_t ipv4 = INVALID_FD, ipv6 = INVALID_FD;
         unsigned int before = resolutions;
         atomic_store_explicit(&udp_binding_failure, failures[i], memory_order_relaxed);
@@ -1987,8 +2007,8 @@ static void test_udp_control_fairness(void) {
     packet[6 + sizeof(host) - 1] = (unsigned char)port;
     memcpy(packet + 7 + sizeof(host) - 1, payload, sizeof(payload));
     socket_t ipv4 = INVALID_FD, ipv6 = INVALID_FD;
-    struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {{0}};
-    struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {{0}};
+    struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {0};
+    struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {0};
     fake_dns = 1;
     assert(forward_udp_request(packet, sizeof(packet), &ipv4, &ipv6, destinations,
                                 cache, monotonic_milliseconds() + 2000, control[0]) == 1);
@@ -2533,8 +2553,8 @@ static void test_resolver_wait_deadline(void) {
         }
     }
     /* DNS has a shorter budget than this still-live UDP association. */
-    struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {{0}};
-    struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {{0}};
+    struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {0};
+    struct udp_dns_entry cache[UDP_DNS_CACHE_LIMIT] = {0};
     socket_t ipv4 = INVALID_FD, ipv6 = INVALID_FD;
     unsigned char packet[] = {0, 0, 0, 3, 4, 'l', 'a', 't', 'e', 0, 80};
     fake_dns = 1;
@@ -2794,6 +2814,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && !strcmp(argv[1], "--test-internals")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
+        test_reply_without_bound_endpoint();
         test_io_completion_deadlines();
         test_dns_cache();
         puts("UDP DNS checks passed (100 literals, zero resolutions; 100 case variants, one resolution; syntax, TTL, ports, failures).");

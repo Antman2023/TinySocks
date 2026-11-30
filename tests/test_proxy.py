@@ -20,6 +20,8 @@ parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("binary", type=Path)
 parser.add_argument("--faults", action="store_true")
 parser.add_argument("--release", action="store_true")
+parser.add_argument("--host-build", action="store_true",
+                    help="skip the address-space requirement for Linux release artifacts")
 parser.add_argument("--runner", metavar="EXECUTABLE")
 options, sys.argv[1:] = parser.parse_known_args()
 BINARY = options.binary.resolve()
@@ -309,6 +311,9 @@ class ProxyTests(ProxyTestCase):
                 bind_host, target.getsockname()[1]) + payload
             self.assertEqual(expected[3], reply_type)
             self.assertEqual(client.recvfrom(100)[0], expected)
+            # Wait for the relay to close before the next case needs a client slot.
+            control.shutdown(socket.SHUT_WR)
+            self.assert_closed(control)
 
     def test_tcp_numeric_domain_and_half_close(self):
         for case in self.numeric_domains:
@@ -1530,8 +1535,9 @@ class WindowsUDPIPv6BindingTests(WindowsUDPBindingTests):
     listen_host = "::1"
 
 
-@unittest.skipUnless(RELEASE_ENABLED and sys.platform == "linux" and not options.runner,
-                     "requires the native default Linux release and address-space limits")
+@unittest.skipUnless(RELEASE_ENABLED and sys.platform == "linux" and
+                     not (options.runner or options.host_build),
+                     "requires a native Linux release artifact and address-space limits")
 class LinuxReleaseResourceTests(ProxyTestCase):
     def test_default_clients_under_address_space_limit(self):
         import resource

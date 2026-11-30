@@ -1,4 +1,5 @@
 ZIG ?= zig
+HOST_CC ?= $(ZIG) cc
 
 # Keep Zig's cache writable when building from a restricted Windows account.
 ZIG_GLOBAL_CACHE_DIR ?= $(CURDIR)/.zig-cache-global
@@ -65,7 +66,7 @@ release: $(RELEASE_OUTPUTS)
 cross-fault-tests: $(CROSS_FAULT_OUTPUTS)
 
 test-release: $(HOST_OUTPUT)
-	$(PYTHON) tests/test_proxy.py ./$(HOST_OUTPUT) --release -v
+	$(PYTHON) tests/test_proxy.py ./$(HOST_OUTPUT) --release --host-build -v
 
 test: $(TEST_OUTPUT) $(FAULT_TEST_OUTPUT)
 	$(PYTHON) tests/test_proxy.py ./$(TEST_OUTPUT) -v
@@ -79,10 +80,10 @@ test: $(TEST_OUTPUT) $(FAULT_TEST_OUTPUT)
 		WindowsUDPBindingTests WindowsUDPIPv6BindingTests -v
 
 $(FAULT_TEST_OUTPUT): tests/test_faults.c tinysocks.c Makefile
-	$(ZIG) cc $(HOST_FLAGS) $(TEST_LIMIT_FLAGS) tests/test_faults.c -o $@ $(HOST_LIBS)
+	$(HOST_CC) $(HOST_FLAGS) $(TEST_LIMIT_FLAGS) tests/test_faults.c -o $@ $(HOST_LIBS)
 
 $(TEST_OUTPUT): tinysocks.c Makefile
-	$(ZIG) cc $(HOST_FLAGS) $(TEST_LIMIT_FLAGS) tinysocks.c -o $@ $(HOST_LIBS)
+	$(HOST_CC) $(HOST_FLAGS) $(TEST_LIMIT_FLAGS) tinysocks.c -o $@ $(HOST_LIBS)
 
 test-bin:
 	mkdir test-bin
@@ -108,7 +109,7 @@ tinysocks-mips: tinysocks.c Makefile
 	$(ZIG) cc -target mips-linux-musleabi $(MIPS_FLAGS) tinysocks.c -o $@ -pthread -static
 
 $(HOST_OUTPUT): tinysocks.c Makefile
-	$(ZIG) cc $(HOST_FLAGS) tinysocks.c -o $@ $(HOST_LIBS)
+	$(HOST_CC) $(HOST_FLAGS) tinysocks.c -o $@ $(HOST_LIBS)
 
 dist:
 	mkdir dist
