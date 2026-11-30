@@ -200,9 +200,9 @@ python3 tests/test_proxy.py ./tinysocks-linux-x86_64 --release -v
 
 CI 在 `master` 推送、Pull Request、`v*` 标签推送及手动触发时执行：
 
-1. Linux、Windows、macOS 协议与故障回归，以及 Linux AddressSanitizer/UndefinedBehaviorSanitizer 检查。
+1. 在 Linux 和 Windows 上运行协议与故障回归，并在 Linux 上运行 AddressSanitizer 和 UndefinedBehaviorSanitizer 检查。
 2. 构建九种发布程序和四种 Linux 跨架构故障程序，生成 SHA-256 校验文件。
-3. 在三个系统测试实际发布附件，并通过 QEMU 测试 ARM64、ARMv7、MIPS、MIPSel 发布及故障附件。
+3. 在三个系统上测试实际发布附件。macOS 在同一个 runner 上先运行源码的协议与故障回归，再校验和测试发布附件。通过 QEMU 测试 ARM64、ARMv7、MIPS、MIPSel 发布及故障附件。
 4. 仅在 `v*` 标签构建通过发布所需检查后创建 GitHub Release；普通分支构建的产物可从 Actions 下载。
 
 测试涵盖握手、TCP/UDP 转发、IPv4/IPv6、背压、半关闭、超时、DNS 缓存和取消、来源校验及资源回收。完整回归细节见[技术说明](docs/technical-notes.md#测试)，执行入口见 [tests/test_proxy.py](tests/test_proxy.py) 与 [tests/test_faults.c](tests/test_faults.c)。
