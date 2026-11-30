@@ -102,9 +102,14 @@ class ProxyTestCase(unittest.TestCase):
             self.proxy.terminate()
         self.proxy.wait(timeout=3)
 
-    def control(self):
-        sock = socket.create_connection((self.listen_host, self.port), 2)
+    def control(self, receive_buffer=None):
+        family = socket.AF_INET6 if ":" in self.listen_host else socket.AF_INET
+        sock = socket.socket(family)
         self.addCleanup(sock.close)
+        if receive_buffer is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
+        sock.settimeout(2)
+        sock.connect((self.listen_host, self.port))
         sock.settimeout(5)
         sock.sendall(GREETING)
         self.assertEqual(recv_exact(sock, 2), b"\x05\x00")
@@ -624,8 +629,8 @@ class ProxyTests(ProxyTestCase):
                 listener.bind(("127.0.0.1", 0))
                 listener.listen()
                 listener.settimeout(2)
-                with self.control() as control:
-                    control.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                # Apply the receive buffer before TCP negotiates the window.
+                with self.control(receive_buffer=65536) as control:
                     control.sendall(b"\x05\x01\x00" + encode_address(*listener.getsockname()))
                     self.assertEqual(read_reply(control)[0][:2], b"\x05\x00")
                     with listener.accept()[0] as target:
