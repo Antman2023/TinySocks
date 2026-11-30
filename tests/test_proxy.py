@@ -533,7 +533,8 @@ class ProxyTests(ProxyTestCase):
     def fill_tcp_direction(self, source, destination):
         source.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
         source.setblocking(False)
-        deadline = time.monotonic() + 2
+        # Filling the TCP send queues can take longer with an emulated relay.
+        deadline = time.monotonic() + 5
         blocked_at = None
         sent = 0
         while time.monotonic() < deadline:
