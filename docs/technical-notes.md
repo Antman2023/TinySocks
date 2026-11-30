@@ -24,7 +24,7 @@ git push origin v1.0.0
 
 Linux 和 macOS 程序下载后需要添加执行权限，例如 `chmod +x tinysocks-linux-x86_64`。
 
-发布程序保留 `-O2` 优化，移除调试信息并清理未使用代码；Linux 还使用链接时优化（LTO）。Windows 和 macOS 使用各自支持的链接参数。发布附件只包含九个程序及校验文件，不包含 PDB 调试文件。CI 在三个系统上下载实际构建附件，校验 SHA-256 并执行协议测试。macOS 在同一个作业中先运行源码回归，再验证发布附件，避免重复等待托管 runner。所有发布检查通过后才创建 Release。
+发布程序保留 `-O2` 优化，移除调试信息并清理未使用代码；Linux 还使用链接时优化（LTO）。Windows 和 macOS 使用各自支持的链接参数。发布附件只包含九个程序及校验文件，不包含 PDB 调试文件。CI 在三个系统上下载实际构建附件，校验 SHA-256 并执行协议测试。macOS 在同一个 macOS 15 ARM64 作业中先运行源码回归，再验证发布附件，避免重复等待托管 runner。所有发布检查通过后才创建 Release。
 
 静态 Linux 附件通过 ELF 栈声明将 musl 的默认客户端及解析线程栈设为 1 MiB，避免 Zig 的默认声明使每个线程预留 8 MiB 地址空间。64 个客户端的栈预留由约 512 MiB 降至 64 MiB；这是虚拟地址空间预留，不等同于实际驻留内存。MIPS 发布代码中的 UDP 主函数栈帧约为 76 KiB，TCP 转发约为 32 KiB，分别位于独立函数中；1 MiB 为调用链及系统解析器保留余量。声明由 [musl 初始化代码](https://github.com/ziglang/zig/blob/master/lib/libc/musl/src/env/__init_tls.c)读取；自定义 Linux 编译命令也应保留相应链接参数。
 

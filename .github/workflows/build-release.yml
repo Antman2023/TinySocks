@@ -98,7 +98,7 @@ jobs:
           - os: ubuntu-latest
             binary: tinysocks-linux-x86_64
             python: python3
-          - os: macos-latest
+          - os: macos-15
             binary: tinysocks-macos
             python: python3
           - os: windows-latest
