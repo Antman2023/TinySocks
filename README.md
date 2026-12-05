@@ -111,7 +111,7 @@ tinysocks [监听地址 [端口]]
 
 ## 从源码编译
 
-需要 [Zig](https://ziglang.org/download/) 和 GNU Make；运行测试另需 Python 3。当前 [CI 工作流](.github/workflows/build-release.yml) 使用 Zig **0.16.0**。
+默认使用 [Zig](https://ziglang.org/download/) 和 GNU Make 构建。运行测试另需 Python 3。当前 [CI 工作流](.github/workflows/build-release.yml) 使用 Zig **0.16.0**。
 
 ```sh
 git clone https://github.com/Antman2023/TinySocks.git
@@ -121,6 +121,8 @@ make host
 ```
 
 Windows 的本机输出为 `tinysocks.exe`，在 PowerShell 中使用 `.\tinysocks.exe` 启动。
+
+Linux 上也可用 GCC 构建本机程序和运行测试：`make host test test-release HOST_CC=gcc`。使用 `make -B` 可在切换编译器后强制重新构建；交叉编译仍使用 Zig。
 
 | 命令 | 输出 |
 | --- | --- |
@@ -190,7 +192,7 @@ make test-release  # 使用默认运行限制的本机程序进行协议回归
 
 测试使用本地回环连接，不依赖外网；IPv6 回环不可用时跳过相应检查。Windows 默认使用 `python`，其他系统使用 `python3`，可通过 `make test PYTHON=解释器路径` 覆盖。
 
-还可以检查下载的发布程序：
+Linux 静态发布附件还需通过一项资源测试，在 128 MiB 虚拟地址空间内同时服务 64 个 UDP 会话。可用以下命令检查下载的 Linux x86_64 附件：
 
 ```sh
 python3 tests/test_proxy.py ./tinysocks-linux-x86_64 --release -v
@@ -198,9 +200,9 @@ python3 tests/test_proxy.py ./tinysocks-linux-x86_64 --release -v
 
 CI 在 `master` 推送、Pull Request、`v*` 标签推送及手动触发时执行：
 
-1. Linux、Windows、macOS 协议与故障回归，以及 Linux AddressSanitizer/UndefinedBehaviorSanitizer 检查。
+1. 在 Linux 和 Windows 上运行协议与故障回归，并在 Linux 上运行 AddressSanitizer 和 UndefinedBehaviorSanitizer 检查。
 2. 构建九种发布程序和四种 Linux 跨架构故障程序，生成 SHA-256 校验文件。
-3. 在三个系统测试实际发布附件，并通过 QEMU 测试 ARM64、ARMv7、MIPS、MIPSel 发布及故障附件。
+3. 在三个系统上测试实际发布附件。macOS 在同一个 runner 上先运行源码的协议与故障回归，再校验和测试发布附件。通过 QEMU 测试 ARM64、ARMv7、MIPS、MIPSel 发布及故障附件。
 4. 仅在 `v*` 标签构建通过发布所需检查后创建 GitHub Release；普通分支构建的产物可从 Actions 下载。
 
 测试涵盖握手、TCP/UDP 转发、IPv4/IPv6、背压、半关闭、超时、DNS 缓存和取消、来源校验及资源回收。完整回归细节见[技术说明](docs/technical-notes.md#测试)，执行入口见 [tests/test_proxy.py](tests/test_proxy.py) 与 [tests/test_faults.c](tests/test_faults.c)。

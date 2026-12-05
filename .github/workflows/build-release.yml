@@ -18,8 +18,6 @@ jobs:
         include:
           - os: ubuntu-latest
             python: python3
-          - os: macos-latest
-            python: python3
           - os: windows-latest
             python: python
     runs-on: ${{ matrix.os }}
@@ -100,7 +98,7 @@ jobs:
           - os: ubuntu-latest
             binary: tinysocks-linux-x86_64
             python: python3
-          - os: macos-latest
+          - os: macos-15
             binary: tinysocks-macos
             python: python3
           - os: windows-latest
@@ -109,6 +107,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      # Run both macOS suites in one hosted job to avoid a second runner allocation.
+      - uses: mlugg/setup-zig@v2
+        if: runner.os == 'macOS'
+        with:
+          version: 0.16.0
+          cache-key: stable-lib-v1
+      - name: Keep Zig library paths stable
+        if: runner.os == 'macOS'
+        run: ${{ matrix.python }} .github/scripts/stabilize-zig-lib.py
+      - name: Test macOS SOCKS5 behavior from source
+        if: runner.os == 'macOS'
+        shell: bash
+        run: make test PYTHON=${{ matrix.python }}
       - uses: actions/download-artifact@v8
         with:
           name: tinysocks-binaries

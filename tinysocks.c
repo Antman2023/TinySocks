@@ -590,23 +590,25 @@ static int send_reply(socket_t client, unsigned char status, socket_t outbound) 
     if (status == 0) {
         struct sockaddr_storage local;
         socklen_t local_length = (socklen_t)sizeof(local);
-        if (getsockname(outbound, (struct sockaddr *)&local, &local_length) == 0) {
-            if (local.ss_family == AF_INET) {
-                const struct sockaddr_in *addr = (const struct sockaddr_in *)&local;
-                memcpy(reply + 4, &addr->sin_addr, 4);
-                memcpy(reply + 8, &addr->sin_port, 2);
-            } else if (local.ss_family == AF_INET6) {
-                const struct sockaddr_in6 *addr = (const struct sockaddr_in6 *)&local;
-                reply[3] = 4;
-                memcpy(reply + 4, &addr->sin6_addr, 16);
-                memcpy(reply + 20, &addr->sin6_port, 2);
-                length = 22;
-            }
+        if (getsockname(outbound, (struct sockaddr *)&local, &local_length) != 0) {
+            reply[1] = 1; /* A successful reply requires the bound endpoint. */
+        } else if (local.ss_family == AF_INET) {
+            const struct sockaddr_in *addr = (const struct sockaddr_in *)&local;
+            memcpy(reply + 4, &addr->sin_addr, 4);
+            memcpy(reply + 8, &addr->sin_port, 2);
+        } else if (local.ss_family == AF_INET6) {
+            const struct sockaddr_in6 *addr = (const struct sockaddr_in6 *)&local;
+            reply[3] = 4;
+            memcpy(reply + 4, &addr->sin6_addr, 16);
+            memcpy(reply + 20, &addr->sin6_port, 2);
+            length = 22;
+        } else {
+            reply[1] = 1;
         }
     }
     /* Resolution and connection precede a separate reply deadline. */
     uint64_t deadline_ms = monotonic_milliseconds() + HANDSHAKE_TIMEOUT_SECONDS * 1000;
-    return send_all(client, reply, length, deadline_ms);
+    return send_all(client, reply, length, deadline_ms) && reply[1] == status;
 }
 
 static void normalize_ipv4_mapped(struct sockaddr_storage *address);
@@ -805,6 +807,13 @@ struct relay_buffer {
     int read_open, write_shutdown;
 };
 
+static int refresh_idle_deadline(uint64_t *deadline_ms) {
+    uint64_t now = monotonic_milliseconds();
+    if (now >= *deadline_ms) return 0;
+    *deadline_ms = now + IDLE_TIMEOUT_SECONDS * 1000;
+    return 1;
+}
+
 static void relay(socket_t client, socket_t target) {
     socket_t sockets[2] = {client, target};
     struct relay_buffer buffers[2] = {
@@ -863,11 +872,10 @@ static void relay(socket_t client, socket_t target) {
                 int n = send(sockets[i], (const char *)out->data + out->offset,
                              (int)contiguous, 0);
                 if (n > 0) {
-                    if (!remaining_milliseconds(deadline_ms)) return;
+                    if (!refresh_idle_deadline(&deadline_ms)) return;
                     out->offset = (out->offset + (size_t)n) % sizeof(out->data);
                     out->length -= (size_t)n;
                     if (!out->length) out->offset = 0;
-                    deadline_ms = monotonic_milliseconds() + IDLE_TIMEOUT_SECONDS * 1000;
                 } else if (n == 0 || (!interrupted(socket_error()) && !would_block(socket_error()))) {
                     return;
                 }
@@ -883,9 +891,8 @@ static void relay(socket_t client, socket_t target) {
                     contiguous = sizeof(in->data) - in->length;
                 int n = recv(sockets[i], (char *)in->data + tail, (int)contiguous, 0);
                 if (n > 0) {
-                    if (!remaining_milliseconds(deadline_ms)) return;
+                    if (!refresh_idle_deadline(&deadline_ms)) return;
                     in->length += (size_t)n;
-                    deadline_ms = monotonic_milliseconds() + IDLE_TIMEOUT_SECONDS * 1000;
                 } else if (n == 0) {
                     in->read_open = 0;
                 } else if (!interrupted(socket_error()) && !would_block(socket_error())) {
@@ -1218,8 +1225,8 @@ static int forward_udp_reply(socket_t outbound, socket_t association,
 
 static void udp_associate(socket_t client, unsigned short requested_port) {
     struct sockaddr_storage local, peer, udp_client;
-    struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {{0}};
-    struct udp_dns_entry dns_cache[UDP_DNS_CACHE_LIMIT] = {{0}};
+    struct udp_destination destinations[UDP_DESTINATION_LIMIT] = {0};
+    struct udp_dns_entry dns_cache[UDP_DNS_CACHE_LIMIT] = {0};
     socklen_t length = (socklen_t)sizeof(local);
     socket_t association = INVALID_FD, ipv4 = INVALID_FD, ipv6 = INVALID_FD;
     if (getsockname(client, (struct sockaddr *)&local, &length) != 0) goto failed;
@@ -1283,19 +1290,19 @@ static void udp_associate(socket_t client, unsigned short requested_port) {
                                                           deadline_ms, client);
                     if (forwarded < 0) break;
                     if (forwarded) {
+                        if (!refresh_idle_deadline(&deadline_ms)) break;
                         udp_client = source;
                         client_known = 1;
-                        deadline_ms = monotonic_milliseconds() + IDLE_TIMEOUT_SECONDS * 1000;
                     }
                 }
             }
         }
         if (client_known && ipv4_index >= 0 && readable[ipv4_index].revents)
-            if (forward_udp_reply(ipv4, association, &udp_client, packet, destinations, deadline_ms))
-                deadline_ms = monotonic_milliseconds() + IDLE_TIMEOUT_SECONDS * 1000;
+            if (forward_udp_reply(ipv4, association, &udp_client, packet, destinations, deadline_ms) &&
+                !refresh_idle_deadline(&deadline_ms)) break;
         if (client_known && ipv6_index >= 0 && readable[ipv6_index].revents)
-            if (forward_udp_reply(ipv6, association, &udp_client, packet, destinations, deadline_ms))
-                deadline_ms = monotonic_milliseconds() + IDLE_TIMEOUT_SECONDS * 1000;
+            if (forward_udp_reply(ipv6, association, &udp_client, packet, destinations, deadline_ms) &&
+                !refresh_idle_deadline(&deadline_ms)) break;
     }
     goto done;
 failed:
