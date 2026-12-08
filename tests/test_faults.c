@@ -1037,7 +1037,9 @@ static void test_dns_cache(void) {
                           &ipv4, &ipv6, destinations, cache));
     assert(resolutions == 1);
     assert(address_port(&cache[0].address) == port);
-    assert(address_port(&destinations[1].address) == other_port);
+    struct sockaddr_storage second_endpoint = {0};
+    memcpy(&second_endpoint, &other, sizeof(other));
+    assert(known_udp_destination(destinations, &second_endpoint));
 
     /* Expiry is absolute: repeated packets do not extend cached DNS lifetime. */
     cached_entry(cache, "cached.test")->expires_at_ms = monotonic_milliseconds() - 1;
@@ -1277,6 +1279,18 @@ static void test_udp_destination_lifetime(void) {
         survivors += receive_udp_destination_reply(fixture, i);
     assert(survivors == UDP_DESTINATION_LIMIT);
 
+    struct sockaddr_storage scoped;
+    assert(parse_numeric_host("fe80::1", &scoped));
+    struct sockaddr_in6 *ipv6_address = (struct sockaddr_in6 *)&scoped;
+    ipv6_address->sin6_port = htons(1234);
+    ipv6_address->sin6_scope_id = 1;
+    remember_udp_destination(fixture->destinations, &scoped, monotonic_milliseconds());
+    assert(known_udp_destination(fixture->destinations, &scoped));
+    ipv6_address->sin6_flowinfo = htonl(1);
+    assert(known_udp_destination(fixture->destinations, &scoped));
+    ipv6_address->sin6_scope_id = 2;
+    assert(!known_udp_destination(fixture->destinations, &scoped));
+
     for (unsigned int i = 0; i <= UDP_DESTINATION_LIMIT; ++i) close_socket(fixture->targets[i]);
     close_socket(fixture->outbound);
     close_socket(fixture->association);
@@ -1286,7 +1300,7 @@ static void test_udp_destination_lifetime(void) {
 #ifdef _WIN32
     WSACleanup();
 #endif
-    puts("UDP destination checks passed (real replies, ports, TTL, failed sends, refresh, capacity eviction).");
+    puts("UDP destination checks passed (real replies, ports, IPv6 scope, TTL, failed sends, refresh, capacity eviction).");
 }
 
 static void control_pair(socket_t pair[2]) {
