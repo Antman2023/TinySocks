@@ -1000,8 +1000,10 @@ static void set_address_port(struct sockaddr_storage *address, unsigned short po
 }
 
 struct udp_destination {
-    struct sockaddr_storage address;
     uint64_t expires_at_ms;
+    unsigned char address[16];
+    uint32_t scope_id;
+    uint16_t family, port;
 };
 
 struct udp_dns_entry {
@@ -1010,36 +1012,54 @@ struct udp_dns_entry {
     uint64_t expires_at_ms;
 };
 
-static void remember_udp_destination(struct udp_destination *destinations,
-                                     const struct sockaddr *address, socklen_t length) {
-    struct sockaddr_storage endpoint;
-    memset(&endpoint, 0, sizeof(endpoint));
-    if ((size_t)length > sizeof(endpoint)) return;
-    memcpy(&endpoint, address, length);
-    normalize_ipv4_mapped(&endpoint);
+/* Send and receive paths normalize IPv4-mapped addresses before lookup. */
+static int matches_udp_destination(const struct udp_destination *destination,
+                                   const struct sockaddr_storage *address, unsigned short port) {
+    if (destination->port != port || destination->family != address->ss_family) return 0;
+    if (destination->family == AF_INET) {
+        const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)address;
+        return memcmp(destination->address, &ipv4->sin_addr, sizeof(ipv4->sin_addr)) == 0;
+    }
+    const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)address;
+    return destination->scope_id == ipv6->sin6_scope_id &&
+           memcmp(destination->address, &ipv6->sin6_addr, sizeof(ipv6->sin6_addr)) == 0;
+}
 
-    uint64_t now = monotonic_milliseconds();
+static void remember_udp_destination(struct udp_destination *destinations,
+                                     const struct sockaddr_storage *address, uint64_t now) {
+    unsigned short port = address_port(address);
+    uint64_t expiry = now + UDP_DESTINATION_TTL_SECONDS * 1000;
     unsigned int slot = 0;
     for (unsigned int i = 0; i < UDP_DESTINATION_LIMIT; ++i) {
         if (destinations[i].expires_at_ms > now &&
-            same_ip(&destinations[i].address, &endpoint) &&
-            address_port(&destinations[i].address) == address_port(&endpoint)) {
-            slot = i;
-            break;
+            matches_udp_destination(&destinations[i], address, port)) {
+            destinations[i].expires_at_ms = expiry;
+            return;
         }
         if (destinations[i].expires_at_ms < destinations[slot].expires_at_ms) slot = i;
     }
-    destinations[slot].address = endpoint;
-    destinations[slot].expires_at_ms = now + UDP_DESTINATION_TTL_SECONDS * 1000;
+    struct udp_destination *destination = &destinations[slot];
+    destination->family = address->ss_family;
+    destination->port = port;
+    if (destination->family == AF_INET) {
+        const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)address;
+        memcpy(destination->address, &ipv4->sin_addr, sizeof(ipv4->sin_addr));
+    } else {
+        const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)address;
+        memcpy(destination->address, &ipv6->sin6_addr, sizeof(ipv6->sin6_addr));
+        destination->scope_id = ipv6->sin6_scope_id;
+    }
+    destination->expires_at_ms = expiry;
 }
 
 static int known_udp_destination(const struct udp_destination *destinations,
                                  const struct sockaddr_storage *source) {
+    if (source->ss_family != AF_INET && source->ss_family != AF_INET6) return 0;
     uint64_t now = monotonic_milliseconds();
+    unsigned short port = address_port(source);
     for (unsigned int i = 0; i < UDP_DESTINATION_LIMIT; ++i) {
         if (destinations[i].expires_at_ms > now &&
-            same_ip(&destinations[i].address, source) &&
-            address_port(&destinations[i].address) == address_port(source))
+            matches_udp_destination(&destinations[i], source, port))
             return 1;
     }
     return 0;
@@ -1064,11 +1084,11 @@ static int send_udp_request(const unsigned char *payload, size_t length,
     socklen_t destination_length = address_length(destination);
     if (*outbound == INVALID_FD || !remaining_milliseconds(deadline_ms) ||
         sendto(*outbound, (const char *)payload, (int)length, 0,
-               (const struct sockaddr *)destination, destination_length) != (int)length ||
-        !remaining_milliseconds(deadline_ms))
+               (const struct sockaddr *)destination, destination_length) != (int)length)
         return 0;
-    remember_udp_destination(destinations, (const struct sockaddr *)destination,
-                             destination_length);
+    uint64_t sent_at_ms = monotonic_milliseconds();
+    if (sent_at_ms >= deadline_ms) return 0;
+    remember_udp_destination(destinations, destination, sent_at_ms);
     return 1;
 }
 
