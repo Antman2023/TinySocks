@@ -1502,17 +1502,16 @@ int main(int argc, char **argv) {
     }
     struct sockaddr_storage bound;
     socklen_t bound_length = (socklen_t)sizeof(bound);
-    char bound_host[256], bound_port[6];
+    char bound_host[256] = {0};
     if (getsockname(listener, (struct sockaddr *)&bound, &bound_length) != 0 ||
         getnameinfo((struct sockaddr *)&bound, bound_length,
-                    bound_host, sizeof(bound_host), bound_port, sizeof(bound_port),
-                    NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+                    bound_host, sizeof(bound_host), NULL, 0, NI_NUMERICHOST) != 0) {
         fprintf(stderr, "Could not determine listen endpoint\n");
         goto done;
     }
     int ipv6 = bound.ss_family == AF_INET6;
-    fprintf(stderr, "SOCKS5 listening on %s%s%s:%s\n",
-            ipv6 ? "[" : "", bound_host, ipv6 ? "]" : "", bound_port);
+    fprintf(stderr, "SOCKS5 listening on %s%s%s:%u\n",
+            ipv6 ? "[" : "", bound_host, ipv6 ? "]" : "", (unsigned)address_port(&bound));
 
     for (;;) {
         socket_t client = accept(listener, NULL, NULL);
