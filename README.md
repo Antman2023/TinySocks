@@ -192,7 +192,7 @@ make test-release  # 使用默认运行限制的本机程序进行协议回归
 
 测试使用本地回环连接，不依赖外网；IPv6 回环不可用时跳过相应检查。Windows 默认使用 `python`，其他系统使用 `python3`，可通过 `make test PYTHON=解释器路径` 覆盖。
 
-Linux 静态发布附件还需通过一项资源测试，在 128 MiB 虚拟地址空间内同时服务 64 个 UDP 会话。可用以下命令检查下载的 Linux x86_64 附件：
+Linux 静态发布附件还需通过两项资源测试。每项将代理的虚拟地址空间限制在 128 MiB，分别验证 64 个并发 TCP 会话和 64 个并发 UDP 会话。可用以下命令检查下载的 Linux x86_64 附件。
 
 ```sh
 python3 tests/test_proxy.py ./tinysocks-linux-x86_64 --release -v

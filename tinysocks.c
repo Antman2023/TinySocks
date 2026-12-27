@@ -801,8 +801,7 @@ connected:
     return result;
 }
 
-struct relay_buffer {
-    unsigned char data[16384];
+struct relay_direction {
     size_t offset, length;
     int read_open, write_shutdown;
 };
@@ -816,17 +815,20 @@ static int refresh_idle_deadline(uint64_t *deadline_ms) {
 
 static void relay(socket_t client, socket_t target) {
     socket_t sockets[2] = {client, target};
-    struct relay_buffer buffers[2] = {
+    /* Only bytes committed by recv enter the ring. Leave unused pages untouched. */
+    unsigned char data[2][16384];
+    const size_t capacity = sizeof(data[0]);
+    struct relay_direction buffers[2] = {
         {.read_open = 1}, {.read_open = 1}
     };
     uint64_t deadline_ms = monotonic_milliseconds() + IDLE_TIMEOUT_SECONDS * 1000;
     for (;;) {
         pollfd_t fds[2];
-        int indices[2] = {-1, -1};
+        int indices[2];
         unsigned int count = 0;
         unsigned int paused_peers = 0;
         for (int i = 0; i < 2; ++i) {
-            struct relay_buffer *buffer = &buffers[i];
+            struct relay_direction *buffer = &buffers[i];
             if (!buffer->read_open && !buffer->length && !buffer->write_shutdown) {
 #ifdef _WIN32
                 shutdown(sockets[1 - i], SD_SEND);
@@ -836,10 +838,10 @@ static void relay(socket_t client, socket_t target) {
                 buffer->write_shutdown = 1;
             }
             short events = 0;
-            if (buffer->read_open && buffer->length < sizeof(buffer->data)) events |= POLLIN;
+            if (buffer->read_open && buffer->length < capacity) events |= POLLIN;
             if (buffers[1 - i].length) events |= POLLOUT;
             if (events) {
-                indices[i] = (int)count;
+                indices[count] = i;
                 fds[count++] = (pollfd_t){sockets[i], events, 0};
             } else if (buffer->length) {
                 /* Backpressure removes this peer from poll, but its reset must
@@ -860,43 +862,48 @@ static void relay(socket_t client, socket_t target) {
             if ((paused_peers & (1u << i)) && !tcp_socket_open(sockets[i])) return;
         if (!ready) continue; /* Periodic checks do not refresh the idle deadline. */
 
+        short events[2] = {0};
+        for (unsigned int j = 0; j < count; ++j) {
+            if (fds[j].revents & POLLNVAL) return;
+            events[indices[j]] = fds[j].revents;
+        }
         for (int i = 0; i < 2; ++i) {
-            if (indices[i] < 0) continue;
-            short events = fds[indices[i]].revents;
-            if (events & POLLNVAL) return;
-            struct relay_buffer *out = &buffers[1 - i];
-            if (out->length && (events & (POLLOUT | POLLERR | POLLHUP))) {
+            struct relay_direction *buffer = &buffers[i];
+            int was_empty = !buffer->length;
+            if (buffer->read_open && buffer->length < capacity &&
+                (events[i] & (POLLIN | POLLERR | POLLHUP))) {
                 if (!remaining_milliseconds(deadline_ms)) return;
-                size_t contiguous = sizeof(out->data) - out->offset;
-                if (contiguous > out->length) contiguous = out->length;
-                int n = send(sockets[i], (const char *)out->data + out->offset,
+                /* A ring keeps unsent bytes in place under backpressure. */
+                size_t tail = (buffer->offset + buffer->length) % capacity;
+                size_t contiguous = capacity - tail;
+                if (contiguous > capacity - buffer->length)
+                    contiguous = capacity - buffer->length;
+                int n = recv(sockets[i], (char *)data[i] + tail, (int)contiguous, 0);
+                if (n > 0) {
+                    if (!refresh_idle_deadline(&deadline_ms)) return;
+                    buffer->length += (size_t)n;
+                } else if (n == 0) {
+                    buffer->read_open = 0;
+                } else {
+                    int error = socket_error();
+                    if (!interrupted(error) && !would_block(error)) return;
+                }
+            }
+            /* Try new data once immediately. A backlog waits for its writer. */
+            if (buffer->length && (was_empty || (events[1 - i] & (POLLOUT | POLLERR | POLLHUP)))) {
+                if (!remaining_milliseconds(deadline_ms)) return;
+                size_t contiguous = capacity - buffer->offset;
+                if (contiguous > buffer->length) contiguous = buffer->length;
+                int n = send(sockets[1 - i], (const char *)data[i] + buffer->offset,
                              (int)contiguous, 0);
                 if (n > 0) {
                     if (!refresh_idle_deadline(&deadline_ms)) return;
-                    out->offset = (out->offset + (size_t)n) % sizeof(out->data);
-                    out->length -= (size_t)n;
-                    if (!out->length) out->offset = 0;
-                } else if (n == 0 || (!interrupted(socket_error()) && !would_block(socket_error()))) {
-                    return;
-                }
-            }
-            struct relay_buffer *in = &buffers[i];
-            if (in->read_open && in->length < sizeof(in->data) &&
-                (events & (POLLIN | POLLERR | POLLHUP))) {
-                if (!remaining_milliseconds(deadline_ms)) return;
-                /* A ring keeps unsent bytes in place under backpressure. */
-                size_t tail = (in->offset + in->length) % sizeof(in->data);
-                size_t contiguous = sizeof(in->data) - tail;
-                if (contiguous > sizeof(in->data) - in->length)
-                    contiguous = sizeof(in->data) - in->length;
-                int n = recv(sockets[i], (char *)in->data + tail, (int)contiguous, 0);
-                if (n > 0) {
-                    if (!refresh_idle_deadline(&deadline_ms)) return;
-                    in->length += (size_t)n;
-                } else if (n == 0) {
-                    in->read_open = 0;
-                } else if (!interrupted(socket_error()) && !would_block(socket_error())) {
-                    return;
+                    buffer->offset = (buffer->offset + (size_t)n) % capacity;
+                    buffer->length -= (size_t)n;
+                    if (!buffer->length) buffer->offset = 0;
+                } else {
+                    int error = socket_error();
+                    if (!n || (!interrupted(error) && !would_block(error))) return;
                 }
             }
         }
@@ -1000,8 +1007,10 @@ static void set_address_port(struct sockaddr_storage *address, unsigned short po
 }
 
 struct udp_destination {
-    struct sockaddr_storage address;
     uint64_t expires_at_ms;
+    unsigned char address[16];
+    uint32_t scope_id;
+    uint16_t family, port;
 };
 
 struct udp_dns_entry {
@@ -1010,36 +1019,54 @@ struct udp_dns_entry {
     uint64_t expires_at_ms;
 };
 
-static void remember_udp_destination(struct udp_destination *destinations,
-                                     const struct sockaddr *address, socklen_t length) {
-    struct sockaddr_storage endpoint;
-    memset(&endpoint, 0, sizeof(endpoint));
-    if ((size_t)length > sizeof(endpoint)) return;
-    memcpy(&endpoint, address, length);
-    normalize_ipv4_mapped(&endpoint);
+/* Send and receive paths normalize IPv4-mapped addresses before lookup. */
+static int matches_udp_destination(const struct udp_destination *destination,
+                                   const struct sockaddr_storage *address, unsigned short port) {
+    if (destination->port != port || destination->family != address->ss_family) return 0;
+    if (destination->family == AF_INET) {
+        const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)address;
+        return memcmp(destination->address, &ipv4->sin_addr, sizeof(ipv4->sin_addr)) == 0;
+    }
+    const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)address;
+    return destination->scope_id == ipv6->sin6_scope_id &&
+           memcmp(destination->address, &ipv6->sin6_addr, sizeof(ipv6->sin6_addr)) == 0;
+}
 
-    uint64_t now = monotonic_milliseconds();
+static void remember_udp_destination(struct udp_destination *destinations,
+                                     const struct sockaddr_storage *address, uint64_t now) {
+    unsigned short port = address_port(address);
+    uint64_t expiry = now + UDP_DESTINATION_TTL_SECONDS * 1000;
     unsigned int slot = 0;
     for (unsigned int i = 0; i < UDP_DESTINATION_LIMIT; ++i) {
         if (destinations[i].expires_at_ms > now &&
-            same_ip(&destinations[i].address, &endpoint) &&
-            address_port(&destinations[i].address) == address_port(&endpoint)) {
-            slot = i;
-            break;
+            matches_udp_destination(&destinations[i], address, port)) {
+            destinations[i].expires_at_ms = expiry;
+            return;
         }
         if (destinations[i].expires_at_ms < destinations[slot].expires_at_ms) slot = i;
     }
-    destinations[slot].address = endpoint;
-    destinations[slot].expires_at_ms = now + UDP_DESTINATION_TTL_SECONDS * 1000;
+    struct udp_destination *destination = &destinations[slot];
+    destination->family = address->ss_family;
+    destination->port = port;
+    if (destination->family == AF_INET) {
+        const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)address;
+        memcpy(destination->address, &ipv4->sin_addr, sizeof(ipv4->sin_addr));
+    } else {
+        const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)address;
+        memcpy(destination->address, &ipv6->sin6_addr, sizeof(ipv6->sin6_addr));
+        destination->scope_id = ipv6->sin6_scope_id;
+    }
+    destination->expires_at_ms = expiry;
 }
 
 static int known_udp_destination(const struct udp_destination *destinations,
                                  const struct sockaddr_storage *source) {
+    if (source->ss_family != AF_INET && source->ss_family != AF_INET6) return 0;
     uint64_t now = monotonic_milliseconds();
+    unsigned short port = address_port(source);
     for (unsigned int i = 0; i < UDP_DESTINATION_LIMIT; ++i) {
         if (destinations[i].expires_at_ms > now &&
-            same_ip(&destinations[i].address, source) &&
-            address_port(&destinations[i].address) == address_port(source))
+            matches_udp_destination(&destinations[i], source, port))
             return 1;
     }
     return 0;
@@ -1064,11 +1091,11 @@ static int send_udp_request(const unsigned char *payload, size_t length,
     socklen_t destination_length = address_length(destination);
     if (*outbound == INVALID_FD || !remaining_milliseconds(deadline_ms) ||
         sendto(*outbound, (const char *)payload, (int)length, 0,
-               (const struct sockaddr *)destination, destination_length) != (int)length ||
-        !remaining_milliseconds(deadline_ms))
+               (const struct sockaddr *)destination, destination_length) != (int)length)
         return 0;
-    remember_udp_destination(destinations, (const struct sockaddr *)destination,
-                             destination_length);
+    uint64_t sent_at_ms = monotonic_milliseconds();
+    if (sent_at_ms >= deadline_ms) return 0;
+    remember_udp_destination(destinations, destination, sent_at_ms);
     return 1;
 }
 
@@ -1482,17 +1509,16 @@ int main(int argc, char **argv) {
     }
     struct sockaddr_storage bound;
     socklen_t bound_length = (socklen_t)sizeof(bound);
-    char bound_host[256], bound_port[6];
+    char bound_host[256] = {0};
     if (getsockname(listener, (struct sockaddr *)&bound, &bound_length) != 0 ||
         getnameinfo((struct sockaddr *)&bound, bound_length,
-                    bound_host, sizeof(bound_host), bound_port, sizeof(bound_port),
-                    NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+                    bound_host, sizeof(bound_host), NULL, 0, NI_NUMERICHOST) != 0) {
         fprintf(stderr, "Could not determine listen endpoint\n");
         goto done;
     }
     int ipv6 = bound.ss_family == AF_INET6;
-    fprintf(stderr, "SOCKS5 listening on %s%s%s:%s\n",
-            ipv6 ? "[" : "", bound_host, ipv6 ? "]" : "", bound_port);
+    fprintf(stderr, "SOCKS5 listening on %s%s%s:%u\n",
+            ipv6 ? "[" : "", bound_host, ipv6 ? "]" : "", (unsigned)address_port(&bound));
 
     for (;;) {
         socket_t client = accept(listener, NULL, NULL);

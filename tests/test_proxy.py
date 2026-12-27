@@ -531,7 +531,9 @@ class ProxyTests(ProxyTestCase):
                     sender.result(timeout=5)
 
     def fill_tcp_direction(self, source, destination):
-        source.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+        # Queue two writes so delayed ACKs on the sending side don't pace
+        # the whole test before the stopped receiver creates backpressure.
+        source.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
         source.setblocking(False)
         # Filling the TCP send queues can take longer with an emulated relay.
         deadline = time.monotonic() + 5
@@ -1545,20 +1547,62 @@ class WindowsUDPIPv6BindingTests(WindowsUDPBindingTests):
                      not (options.runner or options.host_build),
                      "requires a native Linux release artifact and address-space limits")
 class LinuxReleaseResourceTests(ProxyTestCase):
-    def test_default_clients_under_address_space_limit(self):
+    def setUp(self):
         import resource
 
-        limit = 128 * 1024 * 1024
-        resource.prlimit(self.proxy.pid, resource.RLIMIT_AS, (limit, limit))
+        super().setUp()
+        self.limit = 128 * 1024 * 1024
+        resource.prlimit(self.proxy.pid, resource.RLIMIT_AS, (self.limit, self.limit))
 
-        def usage():
-            fields = {}
-            for line in Path(f"/proc/{self.proxy.pid}/status").read_text().splitlines():
-                key, value = line.split(":", 1)
-                if key in ("VmSize", "VmPeak", "VmRSS", "Threads"):
-                    fields[key] = int(value.split()[0])
-            return fields
+    def usage(self):
+        proc = Path(f"/proc/{self.proxy.pid}")
+        fields = {}
+        for line in (proc / "status").read_text().splitlines():
+            key, value = line.split(":", 1)
+            if key in ("VmSize", "VmPeak", "VmRSS", "Threads"):
+                fields[key] = int(value.split()[0])
+        # Page accounting varies by kernel. Report it when available without
+        # imposing a host-specific resident memory threshold on release builds.
+        try:
+            for line in (proc / "smaps_rollup").read_text().splitlines():
+                if line.startswith("Private_Dirty:"):
+                    fields["Private_Dirty"] = int(line.split()[1])
+        except (FileNotFoundError, PermissionError):
+            pass
+        return fields
 
+    def test_idle_tcp_clients_under_address_space_limit(self):
+        before = self.usage()
+        sessions = []
+        with socket.socket() as listener:
+            listener.bind((self.listen_host, 0))
+            listener.listen()
+            listener.settimeout(3)
+            request = b"\x05\x01\x00" + encode_address(*listener.getsockname())
+            for _ in range(64):
+                client = self.control()
+                client.sendall(request)
+                self.assertEqual(read_reply(client)[0][:3], b"\x05\x00\x00")
+                target, _ = listener.accept()
+                self.addCleanup(target.close)
+                target.settimeout(3)
+                sessions.append((client, target))
+
+        idle = self.usage()
+        self.assertEqual(idle["Threads"], 65)
+        for index, (client, target) in enumerate(sessions):
+            with self.subTest(client=index):
+                client.sendall(bytes([index]))
+                self.assertEqual(recv_exact(target, 1), bytes([index]))
+                target.sendall(bytes([255 - index]))
+                self.assertEqual(recv_exact(client, 1), bytes([255 - index]))
+        active = self.usage()
+        self.assertEqual(active["Threads"], 65)
+        self.assertLessEqual(active["VmPeak"], self.limit // 1024)
+        print(f"Linux 64-client TCP check (KiB): start={before}, idle={idle}, "
+              f"after one byte each way={active}", flush=True)
+
+    def test_default_clients_under_address_space_limit(self):
         # Keep every association alive together; sequential short-lived requests
         # would hide the virtual memory reserved by the worker thread stacks.
         sessions = []
@@ -1568,7 +1612,7 @@ class LinuxReleaseResourceTests(ProxyTestCase):
                 endpoint = self.associate(control)
             except (OSError, EOFError) as error:
                 self.fail(f"only {index}/64 clients admitted under 128 MiB: "
-                          f"{error}; {usage()}")
+                          f"{error}; {self.usage()}")
             client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.addCleanup(client.close)
             client.bind((self.listen_host, 0))
@@ -1576,7 +1620,7 @@ class LinuxReleaseResourceTests(ProxyTestCase):
             client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
             client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)
             sessions.append((client, endpoint))
-        self.assertEqual(usage()["Threads"], 65)
+        self.assertEqual(self.usage()["Threads"], 65)
 
         with ExitStack() as stack:
             ipv4 = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -1614,8 +1658,8 @@ class LinuxReleaseResourceTests(ProxyTestCase):
                         target.sendto(received, source)
                         reply = bytes(3) + encode_address(*target.getsockname()[:2]) + data
                         self.assertEqual(client.recvfrom(65536)[0], reply)
-        measured = usage()
-        self.assertLessEqual(measured["VmPeak"], limit // 1024)
+        measured = self.usage()
+        self.assertLessEqual(measured["VmPeak"], self.limit // 1024)
         print(f"Linux 64-client resource check: {measured}", flush=True)
 
 
