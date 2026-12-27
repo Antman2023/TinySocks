@@ -186,6 +186,10 @@ static _Thread_local struct {
     unsigned int send_interrupts, send_blocks, receive_interrupts, receive_blocks;
     uint64_t sent, received;
 } tcp_io;
+/* The synchronous relay fixture observes only its chosen output socket. */
+static _Thread_local socket_t relay_output = INVALID_FD;
+static _Thread_local unsigned int relay_sends, relay_write_polls;
+static _Thread_local int relay_block_first;
 /* Only the chosen control socket has a continuously replenished receive queue. */
 static socket_t continuous_control = INVALID_FD;
 static unsigned int continuous_reads;
@@ -495,6 +499,22 @@ static int injected_send(SOCKET fd, const char *buffer, int length, int flags) {
 #else
 static ssize_t injected_send(int fd, const void *buffer, size_t length, int flags) {
 #endif
+    if (relay_output != INVALID_FD && fd == relay_output) {
+        ++relay_sends;
+        if (relay_sends == 1) {
+            assert(relay_write_polls == 0);
+            if (relay_block_first) {
+#ifdef _WIN32
+                set_test_error(WSAEWOULDBLOCK);
+#else
+                set_test_error(EAGAIN);
+#endif
+                return -1;
+            }
+        } else if (relay_block_first) {
+            assert(relay_write_polls > 0);
+        }
+    }
     if (!tcp_io.enabled) {
         int n = (int)send(fd, buffer, length, flags);
         advance_after_io(fd, n, 1);
@@ -821,8 +841,11 @@ static int expire_connect_wait(int ready) {
     return ready;
 }
 
-/* Hold the association's first poll until real TCP and UDP input are both queued. */
-static void synchronize_udp_input(pollfd_t *fds, size_t count) {
+static void before_poll(pollfd_t *fds, size_t count) {
+    if (relay_output != INVALID_FD)
+        for (size_t i = 0; i < count; ++i)
+            if (fds[i].fd == relay_output && (fds[i].events & POLLOUT)) ++relay_write_polls;
+    /* Hold the association's first poll until real TCP and UDP input are both queued. */
     if (count < 2 || fds[0].fd != udp_fixture_control ||
         atomic_load_explicit(&udp_fixture_phase, memory_order_acquire) == 2) return;
     uint64_t deadline_ms = monotonic_milliseconds() + 2000;
@@ -836,7 +859,7 @@ static void synchronize_udp_input(pollfd_t *fds, size_t count) {
 
 #ifdef _WIN32
 static int injected_wsa_poll(WSAPOLLFD *fds, ULONG count, INT timeout) {
-    synchronize_udp_input(fds, count);
+    before_poll(fds, count);
     int ready = WSAPoll(fds, count, timeout);
     expire_poll_result(fds, count, ready);
     return ready;
@@ -861,7 +884,7 @@ static int injected_select(int ignored, fd_set *readable, fd_set *writable,
 }
 #else
 static int injected_poll(struct pollfd *fds, nfds_t count, int timeout) {
-    synchronize_udp_input(fds, count);
+    before_poll(fds, count);
     if (!fake_connect) {
         int ready = poll(fds, count, timeout);
         if (ready > 0 && (fds[0].revents & POLLIN)) advance_after_resolver_wait();
@@ -1790,6 +1813,51 @@ static void test_expired_ready_events(void) {
 #endif
     observe_real_clock = 0;
     puts("Expired readiness checks passed (TCP both directions, UDP replies, no idle revival, real-time observer).");
+}
+
+static void test_relay_first_send(void) {
+#ifdef _WIN32
+    WSADATA winsock;
+    assert(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+#endif
+    for (int upstream = 0; upstream <= 1; ++upstream) {
+        for (int blocked = 0; blocked <= 1; ++blocked) {
+            socket_t source[2], destination[2];
+            control_pair(source);
+            control_pair(destination);
+            const unsigned char payload[] = "data before FIN";
+            assert(send(source[1], (const char *)payload, sizeof(payload), 0) == sizeof(payload));
+#ifdef _WIN32
+            int how = SD_SEND;
+#else
+            int how = SHUT_WR;
+#endif
+            assert(shutdown(source[1], how) == 0);
+            assert(shutdown(destination[1], how) == 0);
+            relay_sends = relay_write_polls = 0;
+            relay_block_first = blocked;
+            relay_output = destination[0];
+            if (upstream) relay(source[0], destination[0]);
+            else relay(destination[0], source[0]);
+            relay_output = INVALID_FD;
+            assert(relay_sends >= (unsigned int)(1 + blocked));
+            assert(set_nonblocking(destination[1], 1));
+            unsigned char received[sizeof(payload)];
+            uint64_t deadline_ms = monotonic_milliseconds() + 1000;
+            assert(recv_all(destination[1], received, sizeof(received), deadline_ms));
+            assert(!memcmp(received, payload, sizeof(payload)));
+            assert(wait_for_io(destination[1], POLLIN, deadline_ms));
+            assert(recv(destination[1], (char *)received, sizeof(received), 0) == 0);
+            for (int i = 0; i < 2; ++i) {
+                close_socket(source[i]);
+                close_socket(destination[i]);
+            }
+        }
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    puts("TCP first-send checks passed (both directions, no initial write poll, blocked retry, payload before FIN).");
 }
 
 static void test_relay_completion_deadlines(void) {
@@ -2840,6 +2908,7 @@ int main(int argc, char **argv) {
         test_udp_control_fairness();
         test_udp_control_backlog();
         test_expired_ready_events();
+        test_relay_first_send();
         test_relay_completion_deadlines();
         test_connection_fallback();
         test_resolver_setup_cancellation();

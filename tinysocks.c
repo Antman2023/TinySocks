@@ -801,8 +801,7 @@ connected:
     return result;
 }
 
-struct relay_buffer {
-    unsigned char data[16384];
+struct relay_direction {
     size_t offset, length;
     int read_open, write_shutdown;
 };
@@ -816,17 +815,20 @@ static int refresh_idle_deadline(uint64_t *deadline_ms) {
 
 static void relay(socket_t client, socket_t target) {
     socket_t sockets[2] = {client, target};
-    struct relay_buffer buffers[2] = {
+    /* Only bytes committed by recv enter the ring. Leave unused pages untouched. */
+    unsigned char data[2][16384];
+    const size_t capacity = sizeof(data[0]);
+    struct relay_direction buffers[2] = {
         {.read_open = 1}, {.read_open = 1}
     };
     uint64_t deadline_ms = monotonic_milliseconds() + IDLE_TIMEOUT_SECONDS * 1000;
     for (;;) {
         pollfd_t fds[2];
-        int indices[2] = {-1, -1};
+        int indices[2];
         unsigned int count = 0;
         unsigned int paused_peers = 0;
         for (int i = 0; i < 2; ++i) {
-            struct relay_buffer *buffer = &buffers[i];
+            struct relay_direction *buffer = &buffers[i];
             if (!buffer->read_open && !buffer->length && !buffer->write_shutdown) {
 #ifdef _WIN32
                 shutdown(sockets[1 - i], SD_SEND);
@@ -836,10 +838,10 @@ static void relay(socket_t client, socket_t target) {
                 buffer->write_shutdown = 1;
             }
             short events = 0;
-            if (buffer->read_open && buffer->length < sizeof(buffer->data)) events |= POLLIN;
+            if (buffer->read_open && buffer->length < capacity) events |= POLLIN;
             if (buffers[1 - i].length) events |= POLLOUT;
             if (events) {
-                indices[i] = (int)count;
+                indices[count] = i;
                 fds[count++] = (pollfd_t){sockets[i], events, 0};
             } else if (buffer->length) {
                 /* Backpressure removes this peer from poll, but its reset must
@@ -860,43 +862,48 @@ static void relay(socket_t client, socket_t target) {
             if ((paused_peers & (1u << i)) && !tcp_socket_open(sockets[i])) return;
         if (!ready) continue; /* Periodic checks do not refresh the idle deadline. */
 
+        short events[2] = {0};
+        for (unsigned int j = 0; j < count; ++j) {
+            if (fds[j].revents & POLLNVAL) return;
+            events[indices[j]] = fds[j].revents;
+        }
         for (int i = 0; i < 2; ++i) {
-            if (indices[i] < 0) continue;
-            short events = fds[indices[i]].revents;
-            if (events & POLLNVAL) return;
-            struct relay_buffer *out = &buffers[1 - i];
-            if (out->length && (events & (POLLOUT | POLLERR | POLLHUP))) {
+            struct relay_direction *buffer = &buffers[i];
+            int was_empty = !buffer->length;
+            if (buffer->read_open && buffer->length < capacity &&
+                (events[i] & (POLLIN | POLLERR | POLLHUP))) {
                 if (!remaining_milliseconds(deadline_ms)) return;
-                size_t contiguous = sizeof(out->data) - out->offset;
-                if (contiguous > out->length) contiguous = out->length;
-                int n = send(sockets[i], (const char *)out->data + out->offset,
+                /* A ring keeps unsent bytes in place under backpressure. */
+                size_t tail = (buffer->offset + buffer->length) % capacity;
+                size_t contiguous = capacity - tail;
+                if (contiguous > capacity - buffer->length)
+                    contiguous = capacity - buffer->length;
+                int n = recv(sockets[i], (char *)data[i] + tail, (int)contiguous, 0);
+                if (n > 0) {
+                    if (!refresh_idle_deadline(&deadline_ms)) return;
+                    buffer->length += (size_t)n;
+                } else if (n == 0) {
+                    buffer->read_open = 0;
+                } else {
+                    int error = socket_error();
+                    if (!interrupted(error) && !would_block(error)) return;
+                }
+            }
+            /* Try new data once immediately. A backlog waits for its writer. */
+            if (buffer->length && (was_empty || (events[1 - i] & (POLLOUT | POLLERR | POLLHUP)))) {
+                if (!remaining_milliseconds(deadline_ms)) return;
+                size_t contiguous = capacity - buffer->offset;
+                if (contiguous > buffer->length) contiguous = buffer->length;
+                int n = send(sockets[1 - i], (const char *)data[i] + buffer->offset,
                              (int)contiguous, 0);
                 if (n > 0) {
                     if (!refresh_idle_deadline(&deadline_ms)) return;
-                    out->offset = (out->offset + (size_t)n) % sizeof(out->data);
-                    out->length -= (size_t)n;
-                    if (!out->length) out->offset = 0;
-                } else if (n == 0 || (!interrupted(socket_error()) && !would_block(socket_error()))) {
-                    return;
-                }
-            }
-            struct relay_buffer *in = &buffers[i];
-            if (in->read_open && in->length < sizeof(in->data) &&
-                (events & (POLLIN | POLLERR | POLLHUP))) {
-                if (!remaining_milliseconds(deadline_ms)) return;
-                /* A ring keeps unsent bytes in place under backpressure. */
-                size_t tail = (in->offset + in->length) % sizeof(in->data);
-                size_t contiguous = sizeof(in->data) - tail;
-                if (contiguous > sizeof(in->data) - in->length)
-                    contiguous = sizeof(in->data) - in->length;
-                int n = recv(sockets[i], (char *)in->data + tail, (int)contiguous, 0);
-                if (n > 0) {
-                    if (!refresh_idle_deadline(&deadline_ms)) return;
-                    in->length += (size_t)n;
-                } else if (n == 0) {
-                    in->read_open = 0;
-                } else if (!interrupted(socket_error()) && !would_block(socket_error())) {
-                    return;
+                    buffer->offset = (buffer->offset + (size_t)n) % capacity;
+                    buffer->length -= (size_t)n;
+                    if (!buffer->length) buffer->offset = 0;
+                } else {
+                    int error = socket_error();
+                    if (!n || (!interrupted(error) && !would_block(error))) return;
                 }
             }
         }
